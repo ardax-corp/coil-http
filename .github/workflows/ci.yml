@@ -16,7 +16,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
-      COIL_FLAGS: --root ../coil-stdlib/src --root .spool/deps/tls/src --allow-dload tls --dload-trusted tls --allow-attach --allow-net --allow-write --ffi-search-path .spool/deps/tls/native --ffi-search-path ./native
+      COIL_FLAGS: --root ../coil-stdlib/src --root .spool/deps/tls/src --allow-dload tls --dload-trusted tls --allow-net --allow-write --ffi-search-path .spool/deps/tls/native --ffi-search-path ./native
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,7 +34,11 @@ jobs:
       # coil comes from the coil-lang `edge` release (a snapshot of its main,
       # rebuilt after every green coil-lang CI run) instead of a source build.
       - name: Install coil (edge)
+        id: coil
         uses: ardax-corp/coil-lang/.github/actions/setup-coil@main
+
+      - name: Point COIL at it
+        run: echo "COIL=${{ steps.coil.outputs.coil }}" >> "$GITHUB_ENV"
 
       - name: Install tls from coil.lock
         working-directory: coil-http
