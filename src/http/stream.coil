@@ -1,0 +1,308 @@
+// A response whose body is read as it arrives (`Client::open`), for
+// downloads too large to hold in memory or that show progress.
+use io::IoError;
+use http::url::HttpError;
+use http::url::header_name_eq_ci;
+use http::url::http_io;
+use http::conn::HttpConn;
+use http::conn::close_conn;
+use http::conn::read_crlf_line;
+use http::response::parse_chunk_size_line;
+use http::response::parse_int_bytes;
+use string::to_bytes;
+
+/// An HTTP/1.1 response whose body is read piece by piece.
+///
+/// `Client::open` returns one once the status line and header fields are in;
+/// `read` then hands out the body as it arrives, decoded from chunked
+/// transfer encoding when the server used it. The connection is the
+/// stream's own (never pooled) and `close` closes it.
+///
+/// # Examples
+///
+/// ```no_run
+/// use http::client::Client;
+/// use http::request::Request;
+/// use http::stream::zeroed;
+///
+/// fn main() {
+///     let c = Client::new();
+///     let req = Request::new();
+///     req.method("GET");
+///     req.url("https://example.com/big.tar.gz");
+///     let body = match c.open(req) {
+///         Result::Ok(b) => b,
+///         Result::Err(e) => panic e.show(),
+///     };
+///     let total = body.content_length(); // -1 when the server did not say
+///     let buf = zeroed(65536);
+///     let got = 0;
+///     while true {
+///         let n = match body.read(buf) {
+///             Result::Ok(n) => n,
+///             Result::Err(e) => panic e.show(),
+///         };
+///         if n == 0 {
+///             break;
+///         }
+///         got = got + n; // buf[0..n] is the next piece
+///     }
+///     body.close();
+/// }
+/// ```
+class BodyStream {
+    /// The response status code.
+    pub status: int,
+    /// Response header names, in arrival order.
+    pub header_names: Vec<string>,
+    /// Response header values; `header_values[i]` belongs to `header_names[i]`.
+    pub header_values: Vec<string>,
+    /// The URL that answered, after any redirects.
+    pub url: string,
+    conn: HttpConn,
+    // 0: Content-Length (`left` bytes to go), 1: chunked, 2: until the peer
+    // closes, 3: no body.
+    mode: int,
+    left: int,
+    // Chunked: bytes left in the current chunk; -1 before the first size line.
+    chunk_left: int,
+    done: bool,
+}
+
+impl BodyStream {
+    /// Wraps `c`, whose head was just read, for reading the body that
+    /// follows. `body_len` is the framing `header_block_body_len` found:
+    /// the length, 999998 for chunked, 999999 for none given. `no_body` is
+    /// for HEAD requests and 1xx / 204 / 304 answers.
+    pub static fn start(
+        int status,
+        Vec<string> names,
+        Vec<string> values,
+        string url,
+        HttpConn c,
+        int body_len,
+        bool no_body,
+    ) -> BodyStream {
+        let mode = 0;
+        let left = body_len;
+        if no_body {
+            mode = 3;
+            left = 0;
+        } else if body_len == 999998 {
+            mode = 1;
+        } else if body_len == 999999 {
+            mode = 2;
+        }
+        return new BodyStream(
+            status,
+            names,
+            values,
+            url,
+            c,
+            mode,
+            left,
+            -1,
+            mode == 3 || (mode == 0 && left == 0),
+        );
+    }
+
+    /// The value of the first header field named `name` (any case), or `""`.
+    pub fn header(string name) -> string {
+        let i = 0;
+        while i < self.header_names.len() {
+            if header_name_eq_ci(self.header_names[i], name) == 1 {
+                return self.header_values[i];
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    /// The body length from `Content-Length`, or -1 when the body is chunked
+    /// or runs until the connection closes.
+    pub fn content_length() -> int {
+        if self.mode == 0 {
+            return match parse_int_bytes(to_bytes(self.header("Content-Length"))) {
+                Result::Ok(n) => n,
+                Result::Err(_) => -1,
+            };
+        }
+        if self.mode == 3 {
+            return 0;
+        }
+        return -1;
+    }
+
+    /// Reads the next piece of the body into the front of `buf` and returns
+    /// its length: at least 1 byte while there is more, 0 at the end. Waits
+    /// for the socket (other tasks run meanwhile; wrap it in `task::timeout`
+    /// for a deadline). A peer that closes before a framed body is complete
+    /// fails with `Protocol`.
+    pub fn read(Vec<byte> buf) -> Result<int, HttpError> {
+        if self.done || buf.len() == 0 {
+            return 0;
+        }
+        if self.mode == 3 {
+            self.done = true;
+            return 0;
+        }
+        if self.mode == 0 {
+            let want = buf.len();
+            if want > self.left {
+                want = self.left;
+            }
+            let n = self.fill(buf, want)?;
+            if n == 0 {
+                raise HttpError::Protocol;
+            }
+            self.left = self.left - n;
+            if self.left == 0 {
+                self.done = true;
+            }
+            return n;
+        }
+        if self.mode == 2 {
+            let n = self.fill(buf, buf.len())?;
+            if n == 0 {
+                self.done = true;
+            }
+            return n;
+        }
+        // Chunked.
+        if self.chunk_left <= 0 {
+            if self.chunk_left == 0 {
+                // The CRLF after the previous chunk's data.
+                let crlf = read_crlf_line(self.conn)?;
+                if crlf.len() != 0 {
+                    raise HttpError::Protocol;
+                }
+            }
+            let line = read_crlf_line(self.conn)?;
+            let size = parse_chunk_size_line(line)?;
+            if size == 0 {
+                // Trailer fields up to the blank line.
+                let t = read_crlf_line(self.conn)?;
+                while t.len() > 0 {
+                    t = read_crlf_line(self.conn)?;
+                }
+                self.done = true;
+                return 0;
+            }
+            self.chunk_left = size;
+        }
+        let want = buf.len();
+        if want > self.chunk_left {
+            want = self.chunk_left;
+        }
+        let n = self.fill(buf, want)?;
+        if n == 0 {
+            raise HttpError::Protocol;
+        }
+        self.chunk_left = self.chunk_left - n;
+        return n;
+    }
+
+    /// Reads the rest of the body and returns it; for small bodies.
+    pub fn read_all() -> Result<Vec<byte>, HttpError> {
+        let out: Vec<byte> = Vec::new();
+        let buf = zeroed(16384);
+        let n = self.read(buf)?;
+        while n > 0 {
+            let i = 0;
+            while i < n {
+                out.push(buf[i]);
+                i = i + 1;
+            }
+            n = self.read(buf)?;
+        }
+        return out;
+    }
+
+    /// Whether the whole body has been read.
+    pub fn finished() -> bool {
+        return self.done;
+    }
+
+    /// Closes the connection. Reading after it fails; closing twice does nothing.
+    pub fn close() {
+        self.done = true;
+        close_conn(self.conn);
+    }
+
+    fn drop() {
+        close_conn(self.conn);
+    }
+
+    // Up to `max` (<= buf.len(), > 0) body bytes into the front of `buf`:
+    // buffered bytes first, else one socket read. 0 means the peer closed.
+    fn fill(Vec<byte> buf, int max) -> Result<int, HttpError> {
+        let have = self.conn.leftover.len();
+        if have > 0 {
+            let take = max;
+            if take > have {
+                take = have;
+            }
+            let i = 0;
+            while i < take {
+                buf[i] = self.conn.leftover[i];
+                i = i + 1;
+            }
+            let rest: Vec<byte> = Vec::new();
+            let j = take;
+            while j < have {
+                rest.push(self.conn.leftover[j]);
+                j = j + 1;
+            }
+            self.conn.leftover = rest;
+            return take;
+        }
+        if max < buf.len() {
+            let part = zeroed(max);
+            let n = self.read_into(part)?;
+            let i = 0;
+            while i < n {
+                buf[i] = part[i];
+                i = i + 1;
+            }
+            return n;
+        }
+        return self.read_into(buf)?;
+    }
+
+    // One socket read into `buf`, waiting until there is data; 0 when the
+    // peer closed.
+    fn read_into(Vec<byte> buf) -> Result<int, HttpError> {
+        while true {
+            let n = match self.conn.inner.read(buf) {
+                Result::Ok(Option::Some(k)) => k,
+                Result::Ok(Option::None) => {
+                    return 0;
+                },
+                Result::Err(IoError::WouldBlock) => 0,
+                Result::Err(e) => {
+                    raise HttpError::Io(e);
+                },
+            };
+            if n > 0 {
+                return n;
+            }
+            self.wait()?;
+        }
+    }
+
+    fn wait() -> Result<unit, HttpError> {
+        return self.conn.inner.wait_readable().map_err(http_io)?;
+    }
+}
+
+/// A buffer of `n` zero bytes, for `BodyStream::read`.
+fn zeroed(int n) -> Vec<byte> {
+    let z: byte = 0;
+    let out: Vec<byte> = Vec::with_capacity(n);
+    let i = 0;
+    while i < n {
+        out.push(z);
+        i = i + 1;
+    }
+    return out;
+}

@@ -1,0 +1,102 @@
+// Redirect targets and the follow-up request (http::redirect).
+use tests::assert;
+use http::url::HttpError;
+use http::url::Url;
+use http::url::parse_url;
+use http::request::Request;
+use http::redirect::resolve_location;
+use http::redirect::redirect_request;
+
+fn url(string s) -> Url {
+    return match parse_url(s) {
+        Result::Ok(u) => u,
+        Result::Err(e) => panic s + ": " + e.show(),
+    };
+}
+
+fn next(Request req, int status, string location) -> Option<Request> {
+    return match redirect_request(req, url(req.url_val()), status, location) {
+        Result::Ok(o) => o,
+        Result::Err(e) => panic e.show(),
+    };
+}
+
+fn req(string method, string u) -> Request {
+    let r = Request::new();
+    r.method(method);
+    r.url(u);
+    return r;
+}
+
+test("resolve location") {
+    let base = url("https://example.com:8443/a/b?x=1");
+    assert!(resolve_location(base, "https://cdn.example/f") == "https://cdn.example/f", "absolute");
+    assert!(
+        resolve_location(base, "//cdn.example/f") == "https://cdn.example/f",
+        "scheme-relative",
+    );
+    assert!(
+        resolve_location(base, "/c") == "https://example.com:8443/c",
+        "absolute path keeps the port",
+    );
+    assert!(resolve_location(base, "c?y=2") == "https://example.com:8443/a/c?y=2", "relative path");
+}
+
+test("not a redirect") {
+    let r = req("GET", "https://example.com/");
+    assert!(next(r, 200, "https://elsewhere/").is_none(), "200");
+    assert!(next(r, 302, "").is_none(), "302 without Location");
+}
+
+test("303 and POST 302 switch to GET") {
+    let r = req("POST", "https://example.com/form");
+    r.header("Content-Type", "text/plain");
+    r.body(string::to_bytes("x"));
+    let n = match next(r, 303, "/done") {
+        Option::Some(n) => n,
+        Option::None => panic "no redirect",
+    };
+    assert!(n.method_val() == "GET" && n.body_val().len() == 0, "303 is GET");
+    assert!(n.headers_val().count() == 0, "Content-Type dropped");
+    let p = match next(r, 302, "/done") {
+        Option::Some(n) => n,
+        Option::None => panic "no redirect",
+    };
+    assert!(p.method_val() == "GET", "POST 302 is GET");
+    let k = match next(r, 307, "/again") {
+        Option::Some(n) => n,
+        Option::None => panic "no redirect",
+    };
+    assert!(k.method_val() == "POST" && k.body_val().len() == 1, "307 keeps method and body");
+}
+
+test("credentials stay on the origin") {
+    let r = req("GET", "https://example.com/a");
+    r.header("Authorization", "Bearer t");
+    r.header("Range", "bytes=0-9");
+    let same = match next(r, 302, "/b") {
+        Option::Some(n) => n,
+        Option::None => panic "no redirect",
+    };
+    assert!(same.headers_val().count() == 2, "same origin keeps both");
+    let other = match next(r, 302, "https://cdn.example/b") {
+        Option::Some(n) => n,
+        Option::None => panic "no redirect",
+    };
+    assert!(other.headers_val().count() == 1, "other origin drops Authorization");
+    assert!(other.headers_val().name_at(0) == "Range", "Range kept");
+}
+
+test("no https to http downgrade") {
+    let r = req("GET", "https://example.com/a");
+    let refused = match redirect_request(
+        r,
+        url("https://example.com/a"),
+        301,
+        "http://example.com/a",
+    ) {
+        Result::Err(HttpError::Redirect) => true,
+        default => false,
+    };
+    assert!(refused, "downgrade refused");
+}

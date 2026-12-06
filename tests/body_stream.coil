@@ -1,0 +1,150 @@
+// Client::open over loopback: bodies framed by Content-Length, chunked
+// encoding and connection close, read piece by piece, and redirects.
+use tests::assert;
+use io::Stream;
+use io::IoError;
+use io::net::tcp::listen;
+use io::net::tcp::accept;
+use io::net::tcp::local_addr;
+use io::sync::write_all;
+use io::sync::accept_wait;
+use string::{to_bytes, from_bytes};
+use text::Searchable;
+use task::{scope, Scope};
+use http::client::Client;
+use http::request::Request;
+use http::stream::BodyStream;
+use http::stream::zeroed;
+use http::conn::HttpConn;
+use http::conn::read_http_head;
+use http::conn::close_conn;
+
+// Answers one request per connection with the next canned response, then
+// closes the connection.
+fn serve(Stream listener, Vec<string> answers) -> int {
+    let i = 0;
+    while i < answers.len() {
+        let sock = match accept_wait(listener) {
+            Result::Ok(s) => s,
+            Result::Err(_) => panic "accept",
+        };
+        let c = HttpConn::wrap(sock);
+        match read_http_head(c) {
+            Result::Ok(_) => 0,
+            Result::Err(e) => panic e.show(),
+        }
+        match write_all(sock, to_bytes(answers[i])) {
+            Result::Ok(_) => 0,
+            Result::Err(_) => panic "write",
+        }
+        close_conn(c);
+        i = i + 1;
+    }
+    return i;
+}
+
+// The body of GET `path`, read 3 bytes at a time, and the stream.
+fn fetch(int port, string path, int redirects) -> (string, BodyStream) {
+    let c = Client::new();
+    c.follow_redirects(redirects);
+    let req = Request::new();
+    req.method("GET");
+    req.url("http://127.0.0.1:" + port.show() + path);
+    let b = match c.open(req) {
+        Result::Ok(b) => b,
+        Result::Err(e) => panic e.show(),
+    };
+    let out: Vec<byte> = Vec::new();
+    let buf = zeroed(3);
+    let n = match b.read(buf) {
+        Result::Ok(n) => n,
+        Result::Err(e) => panic e.show(),
+    };
+    while n > 0 {
+        let i = 0;
+        while i < n {
+            out.push(buf[i]);
+            i = i + 1;
+        }
+        n = match b.read(buf) {
+            Result::Ok(n) => n,
+            Result::Err(e) => panic e.show(),
+        };
+    }
+    b.close();
+    return (from_bytes(out).unwrap_or("?"), b);
+}
+
+fn run(Vec<string> answers, string path, int redirects) -> (string, BodyStream) {
+    let listener = match listen("127.0.0.1", 0) {
+        Result::Ok(l) => l,
+        Result::Err(_) => panic "listen",
+    };
+    let (_, port) = match local_addr(listener) {
+        Result::Ok(a) => a,
+        Result::Err(_) => panic "addr",
+    };
+    let r = scope(fn (Scope s) use (listener, answers, port, path, redirects) {
+        let srv = s.spawn(fn () use (listener, answers) => serve(listener, answers));
+        let got = fetch(port, path, redirects);
+        let _ = srv.join();
+        return got;
+    });
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(e) => panic e.show(),
+    };
+}
+
+fn one(string answer) -> Vec<string> {
+    let v: Vec<string> = Vec::new();
+    v.push(answer);
+    return v;
+}
+
+test("content-length body") {
+    let (body, b) = run(
+        one("HTTP/1.1 200 OK\r\nContent-Length: 11\r\nX-Kind: fixed\r\n\r\nhello world"),
+        "/",
+        0,
+    );
+    assert!(body == "hello world", "body: " + body);
+    assert!(b.status == 200 && b.content_length() == 11, "length");
+    assert!(b.header("x-kind") == "fixed", "header lookup ignores case");
+    assert!(b.finished(), "finished");
+}
+
+test("chunked body") {
+    let (body, b) = run(
+        one(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\nX-Trailer: t\r\n\r\n",
+        ),
+        "/",
+        0,
+    );
+    assert!(body == "hello world", "body: " + body);
+    assert!(b.content_length() == -1, "no length");
+}
+
+test("body until close") {
+    let (body, _) = run(one("HTTP/1.1 200 OK\r\n\r\nuntil the end"), "/", 0);
+    assert!(body == "until the end", "body: " + body);
+}
+
+test("redirects are followed") {
+    let answers: Vec<string> = Vec::new();
+    answers.push("HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n");
+    answers.push("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone");
+    let (body, b) = run(answers, "/start", 5);
+    assert!(body == "done" && b.status == 200, "body: " + body);
+    assert!(b.url.ends_with("/final"), "url: " + b.url);
+}
+
+test("redirects are not followed by default") {
+    let (body, b) = run(
+        one("HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 2\r\n\r\nno"),
+        "/start",
+        0,
+    );
+    assert!(b.status == 302 && body == "no", "the 3xx is the answer");
+}
