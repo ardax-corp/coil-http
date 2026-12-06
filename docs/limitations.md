@@ -1,7 +1,8 @@
 # Limitations (v1)
 
 - HTTP/1.1 and HTTP/2 (cleartext prior knowledge and TLS ALPN `h2`, with HTTP/1.1 fallback). WebSocket is an H1 upgrade only (see [h2.md](h2.md), [ws.md](ws.md), [h3.md](h3.md))
-- No redirects or cookies
+- No cookies. Redirects are off by default (`Client::follow_redirects`). Proxies are CONNECT tunnels only (no TLS to the proxy itself, no absolute-form requests)
+- No read timeout on the client: wrap a `BodyStream::read` in `task::timeout`
 - Connection pool reuses TCP and frames each message by `Content-Length` or chunked transfer encoding
 - HTTP/2 `Client::h2_get` / `h2_send` reuse one connection per origin on that client (not the HTTP/1.1 pool). `h2_connect` / `h2_request` stay one-shot
 - `fn drop()` on `HttpConn` / `ConnPool` / `Client` / `Server` closes owned sockets at GC time (and VM teardown), not RAII. Prefer `Client::close` / `close_conn` when shutdown must happen now

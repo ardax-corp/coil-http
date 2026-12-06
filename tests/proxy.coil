@@ -1,0 +1,61 @@
+// Proxy URLs and NO_PROXY matching (http::proxy).
+use tests::assert;
+use http::proxy::Proxy;
+use http::url::HttpError;
+
+fn parsed(string url) -> Proxy {
+    return match Proxy::parse(url) {
+        Result::Ok(p) => p,
+        Result::Err(e) => panic url + ": " + e.show(),
+    };
+}
+
+test("proxy url forms") {
+    let p = parsed("http://127.0.0.1:3128");
+    assert!(p.host == "127.0.0.1" && p.port == 3128 && p.auth == "", "plain");
+    let q = parsed("proxy.example");
+    assert!(q.host == "proxy.example" && q.port == 1080, "no scheme, default port");
+    let r = parsed("http://proxy.example:8080/");
+    assert!(r.port == 8080, "trailing slash");
+}
+
+test("proxy credentials become Basic auth") {
+    // base64("user:p@ss") with the `@` percent-encoded in the URL.
+    let p = parsed("http://user:p%40ss@proxy.example:3128");
+    assert!(p.host == "proxy.example", "host after the last @");
+    assert!(p.auth == "Basic dXNlcjpwQHNz", "auth: " + p.auth);
+}
+
+test("bad proxy urls") {
+    let https = match Proxy::parse("https://proxy.example:443") {
+        Result::Err(HttpError::UnsupportedScheme) => true,
+        default => false,
+    };
+    assert!(https, "https proxy");
+    let port = match Proxy::parse("http://proxy.example:99999") {
+        Result::Err(HttpError::BadUrl) => true,
+        default => false,
+    };
+    assert!(port, "port out of range");
+    let empty = match Proxy::parse("http://:3128") {
+        Result::Err(HttpError::BadUrl) => true,
+        default => false,
+    };
+    assert!(empty, "empty host");
+}
+
+test("no_proxy matching") {
+    let p = parsed("http://127.0.0.1:3128");
+    p.bypass("localhost, .internal.example,corp.example:8080,*.svc.local");
+    assert!(p.applies_to("github.com"), "other hosts use the proxy");
+    assert!(p.applies_to("localhost") == false, "exact host");
+    assert!(p.applies_to("LOCALHOST") == false, "case-insensitive");
+    assert!(p.applies_to("a.internal.example") == false, ".domain suffix");
+    assert!(p.applies_to("internal.example") == false, ".domain itself");
+    assert!(p.applies_to("x.corp.example") == false, "domain covers subdomains, port ignored");
+    assert!(p.applies_to("notcorp.example"), "suffix needs a dot boundary");
+    assert!(p.applies_to("db.svc.local") == false, "*.domain");
+    let all = parsed("http://127.0.0.1:3128");
+    all.bypass("*");
+    assert!(all.applies_to("github.com") == false, "* bypasses everything");
+}

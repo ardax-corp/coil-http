@@ -294,13 +294,12 @@ fn append_read(Vec<byte> acc, Vec<byte> chunk, int nread) {
     }
 }
 
-/// Reads one complete HTTP/1.1 message (head and body) from `c`.
-///
-/// The body is framed by `Content-Length` or chunked encoding (returned still
-/// chunked); a message with neither ends at the head. Bytes after the message
-/// stay on `c`. Waits while the socket has no data. Returns `Protocol` when the
-/// peer closes before the head is complete and `Io` when the socket fails.
-fn read_http_message(HttpConn c) -> Result<Vec<byte>, HttpError> {
+/// Reads the head of one HTTP/1.1 message from `c`: the start line and
+/// header fields up to and including the blank line. Whatever was read past
+/// it (the start of the body) stays on `c` for `read_http_message` or a
+/// `BodyStream`. Returns `Protocol` when the peer closes before the head is
+/// complete and `Io` when the socket fails.
+fn read_http_head(HttpConn c) -> Result<Vec<byte>, HttpError> {
     let acc = leftover_take(c, c.leftover.len());
     let chunk = make_chunk();
     let guard = 0;
@@ -376,10 +375,19 @@ fn read_http_message(HttpConn c) -> Result<Vec<byte>, HttpError> {
     if sep == 999999 {
         http_err_protocol()?;
     }
-    let head = bytes_slice_resp(acc, 0, sep + 4);
-    let extra = bytes_slice_resp(acc, sep + 4, acc.len());
-    c.leftover = extra;
-    let header_bytes = bytes_slice_resp(acc, 0, sep);
+    c.leftover = bytes_slice_resp(acc, sep + 4, acc.len());
+    return bytes_slice_resp(acc, 0, sep + 4);
+}
+
+/// Reads one complete HTTP/1.1 message (head and body) from `c`.
+///
+/// The body is framed by `Content-Length` or chunked encoding (returned still
+/// chunked); a message with neither ends at the head. Bytes after the message
+/// stay on `c`. Waits while the socket has no data. Returns `Protocol` when the
+/// peer closes before the head is complete and `Io` when the socket fails.
+fn read_http_message(HttpConn c) -> Result<Vec<byte>, HttpError> {
+    let head = read_http_head(c)?;
+    let header_bytes = bytes_slice_resp(head, 0, head.len() - 4);
     let body_len = header_block_body_len(header_bytes)?;
     if body_len == 999998 {
         let wire = read_chunked_wire(c)?;

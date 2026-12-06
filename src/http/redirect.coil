@@ -1,0 +1,144 @@
+// Following HTTP redirects: where a 3xx response points, and the request
+// that goes there.
+use text::Searchable;
+use conv::int_to_dec;
+use http::url::HttpError;
+use http::url::Url;
+use http::url::parse_url;
+use http::url::header_name_eq_ci;
+use http::request::Request;
+
+/// The value of the first field named `name` (any case) in a header list, or `""`.
+fn header_ci(Vec<string> names, Vec<string> values, string name) -> string {
+    let i = 0;
+    while i < names.len() {
+        if header_name_eq_ci(names[i], name) == 1 {
+            return values[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn default_port(string scheme) -> int {
+    if scheme == "https" || scheme == "wss" {
+        return 443;
+    }
+    return 80;
+}
+
+/// `scheme://host[:port]` of `u`, the port only when it is not the default.
+fn origin_of(Url u) -> string {
+    let o = u.scheme + "://" + u.host;
+    if u.port != default_port(u.scheme) {
+        o = o + ":" + int_to_dec(u.port);
+    }
+    return o;
+}
+
+/// The absolute URL a `Location` value names, resolved against `base`.
+///
+/// # Examples
+///
+/// ```
+/// # use tests::assert;
+/// use http::url::parse_url;
+/// use http::redirect::resolve_location;
+///
+/// let base = match parse_url("https://example.com/a/b?x=1") {
+///     Result::Ok(u) => u,
+///     Result::Err(e) => panic e.show(),
+/// };
+/// assert!(resolve_location(base, "https://cdn.example/f") == "https://cdn.example/f");
+/// assert!(resolve_location(base, "//cdn.example/f") == "https://cdn.example/f");
+/// assert!(resolve_location(base, "/c") == "https://example.com/c");
+/// assert!(resolve_location(base, "c") == "https://example.com/a/c");
+/// ```
+fn resolve_location(Url base, string location) -> string {
+    let lower = location;
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return location;
+    }
+    if location.starts_with("//") {
+        return base.scheme + ":" + location;
+    }
+    if location.starts_with("/") {
+        return origin_of(base) + location;
+    }
+    // Relative to the base path's directory (its query dropped).
+    let path = base.path;
+    let q = path.find("?");
+    match q {
+        Option::Some(sp) => {
+            path = path.slice(0, sp.start).unwrap_or(path);
+        },
+        Option::None => {},
+    }
+    let dir = "/";
+    let spans = path.find_all("/");
+    if spans.len() > 0 {
+        let last = spans[spans.len() - 1];
+        dir = path.slice(0, last.start + 1).unwrap_or("/");
+    }
+    return origin_of(base) + dir + location;
+}
+
+fn is_redirect(int status) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+/// The request to send next when `status` / `location` redirect `req`
+/// (sent to `u`), or `None` when the response is not a redirect (or has no
+/// `Location`). Fails with `Redirect` for a redirect from `https` to `http`
+/// and `BadUrl` when the target does not parse.
+fn redirect_request(
+    Request req,
+    Url u,
+    int status,
+    string location,
+) -> Result<Option<Request>, HttpError> {
+    if is_redirect(status) == false || location.len() == 0 {
+        return Option::None;
+    }
+    let target = resolve_location(u, location);
+    let next_url = parse_url(target)?;
+    if u.scheme == "https" && next_url.scheme == "http" {
+        raise HttpError::Redirect;
+    }
+    let method = req.method_val();
+    let keep_body = true;
+    if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+        if method != "HEAD" {
+            method = "GET";
+        }
+        keep_body = false;
+    }
+    let same_origin = origin_of(u) == origin_of(next_url);
+    let out = Request::new();
+    out.method(method);
+    out.url(target);
+    let h = req.headers_val();
+    let i = 0;
+    while i < h.names.len() {
+        let name = h.names[i];
+        let value = h.values[i];
+        i = i + 1;
+        if same_origin == false {
+            if header_name_eq_ci(name, "Authorization") == 1 ||
+               header_name_eq_ci(name, "Cookie") == 1 {
+                continue;
+            }
+        }
+        if keep_body == false {
+            if header_name_eq_ci(name, "Content-Type") == 1 ||
+               header_name_eq_ci(name, "Content-Length") == 1 {
+                continue;
+            }
+        }
+        out.header(name, value);
+    }
+    if keep_body {
+        out.body(req.body_val());
+    }
+    return Option::Some(out);
+}

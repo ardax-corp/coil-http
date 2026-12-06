@@ -38,6 +38,12 @@ enum HttpError {
     Io(IoError),
     /// The TLS layer failed.
     Tls(TlsError),
+    /// The proxy refused the CONNECT tunnel with this status (407: it wants
+    /// credentials, 403: a policy refusal).
+    Proxy(int),
+    /// A response redirected more times than the client allows, or to a URL
+    /// it will not follow (`https` to `http`).
+    Redirect,
 }
 
 /// A parsed `http`, `https`, `ws` or `wss` URL.

@@ -25,12 +25,19 @@ use http::request::{
 };
 use http::response::{
     Response,
+    bytes_slice_resp,
+    collect_header_pairs,
+    header_block_body_len,
+    parse_status_line,
     parse_response,
     response_body_len,
     response_status,
 };
 use http::pool::{ConnPool};
-use http::conn::{read_http_message};
+use http::proxy::{Proxy, proxy_from_env};
+use http::conn::{HttpConn, close_conn, read_http_head, read_http_message};
+use http::stream::{BodyStream};
+use http::redirect::{redirect_request, header_ci};
 use http::h2_session::{H2ClientSlot, h2_slot_close, h2_slot_empty, h2_slot_exchange};
 
 /// An HTTP client for `http://` and `https://` URLs.
@@ -47,10 +54,12 @@ use http::h2_session::{H2ClientSlot, h2_slot_close, h2_slot_empty, h2_slot_excha
 /// `h2,http/1.1` and falls back to HTTP/1.1 on the same connection when the
 /// server does not pick `h2`.
 ///
-/// HTTPS certificates are verified against the bundled webpki roots through coil-tls. The
-/// program needs `--allow-net`, and for HTTPS also `--allow-attach` and the
-/// `libtls` grants (see the package README). There are no redirects, cookies or
-/// timeouts; a non-2xx status is an ordinary `Ok` response.
+/// HTTPS certificates are verified against the bundled webpki roots through coil-tls,
+/// plus any `ca_file`. The program needs `--allow-net`, and for HTTPS the `libtls`
+/// grants (see the package README). `proxy` / `proxy_from_env` tunnel requests
+/// through an HTTP proxy, `follow_redirects` follows 3xx answers (off by default),
+/// `connect_timeout` bounds connecting, and `open` streams a large body. There are
+/// no cookies; a non-2xx status is an ordinary `Ok` response.
 ///
 /// Call `close` when done: dropping the client closes its sockets only when the
 /// garbage collector runs.
@@ -80,19 +89,69 @@ class Client {
     pool: ConnPool,
     use_pool: int,
     h2: H2ClientSlot,
+    max_redirects: int,
 }
 
 impl Client {
     /// A client with HTTP/1.1 connection pooling on and no open connections.
     pub static fn new() -> Client {
         let p = ConnPool::new();
-        return new Client(p, 1, h2_slot_empty());
+        return new Client(p, 1, h2_slot_empty(), 0);
     }
 
     /// Turns pooling off: later requests send `Connection: close` and close their
     /// connection after the response.
     pub fn no_pool() {
         self.use_pool = 0;
+    }
+
+    /// Sends every later HTTP/1.1 request through the HTTP proxy at `url`
+    /// (`http://[user:password@]host[:port]`), as a CONNECT tunnel; see
+    /// `Proxy::parse` for its errors. Pooled connections are closed.
+    pub fn proxy(string url) -> Result<unit, HttpError> {
+        let p = Proxy::parse(url)?;
+        self.pool.clear();
+        self.pool.proxy = Option::Some(p);
+        return ();
+    }
+
+    /// Takes the proxy from the environment as curl does: `HTTPS_PROXY`,
+    /// else `HTTP_PROXY`, else `ALL_PROXY` (lower-case names first), with
+    /// `NO_PROXY` hosts going direct. Returns whether one was set. Needs
+    /// `--allow-env`; without it, or with nothing set, requests go direct.
+    pub fn proxy_from_env() -> bool {
+        let p = match proxy_from_env("https") {
+            Option::Some(p) => Option::Some(p),
+            Option::None => proxy_from_env("http"),
+        };
+        self.pool.clear();
+        self.pool.proxy = p;
+        return p.is_some();
+    }
+
+    /// Trusts the PEM certificates in the file at `path` for `https`, on top
+    /// of the bundled Mozilla roots (a company CA, or a proxy that inspects
+    /// TLS). `""` goes back to the bundled roots alone.
+    pub fn ca_file(string path) {
+        self.pool.clear();
+        self.pool.ca_path = path;
+    }
+
+    /// Fails connecting (the TCP connect, and the TLS handshake for
+    /// `https`) when either takes longer than `ms` milliseconds, with
+    /// `Io(TimedOut)` / `Tls`; 0 or less (the default) waits as long as it takes.
+    pub fn connect_timeout(int ms) {
+        self.pool.connect_ms = ms;
+    }
+
+    /// Follows up to `n` redirects (301, 302, 303, 307, 308) in `send`, `get`,
+    /// `post` and `open`; 0 (the default) returns the 3xx response as it is.
+    /// A 303, and a 301 / 302 answering a POST, is fetched again with GET and
+    /// no body; the others keep the method and body. `Authorization` and
+    /// `Cookie` are dropped when the redirect leaves the origin. More than `n`
+    /// redirects, or one from `https` to `http`, fails with `Redirect`.
+    pub fn follow_redirects(int n) {
+        self.max_redirects = n;
     }
 
     /// Closes every pooled HTTP/1.1 connection and the HTTP/2 session.
@@ -179,14 +238,99 @@ impl Client {
     /// }
     /// ```
     pub fn send(Request req) -> Result<Response, HttpError> {
+        let hops = 0;
+        let cur = req;
+        while true {
+            let u = parse_url(cur.url_val())?;
+            let head = self.head_for(cur, u, self.use_pool == 1)?;
+            let resp = self.request_send(head, u, cur.body_val())?;
+            let next = redirect_request(cur, u, resp.status, header_ci(resp.header_names, resp.header_values, "Location"))?;
+            match next {
+                Option::None => {
+                    return resp;
+                },
+                Option::Some(r) => {
+                    if hops >= self.max_redirects {
+                        if self.max_redirects == 0 {
+                            return resp;
+                        }
+                        raise HttpError::Redirect;
+                    }
+                    hops = hops + 1;
+                    cur = r;
+                },
+            };
+        }
+    }
+
+    /// Sends `req` over HTTP/1.1 on a connection of its own and returns once
+    /// the status line and header fields are in, with the body still to be
+    /// read from the returned `BodyStream`; for downloads too large to hold
+    /// in memory, or to show progress. Redirects are followed as `send`
+    /// follows them. Errors are as for `send`.
+    pub fn open(Request req) -> Result<BodyStream, HttpError> {
+        let hops = 0;
+        let cur = req;
+        while true {
+            let u = parse_url(cur.url_val())?;
+            let head = self.head_for(cur, u, false)?;
+            let msg = concat_bytes(head, cur.body_val());
+            let s = self.pool.open_stream(u)?;
+            let c = HttpConn::wrap(s);
+            match write_all(c.stream(), msg) {
+                Result::Ok(_) => 0,
+                Result::Err(e) => {
+                    close_conn(c);
+                    raise HttpError::Io(e);
+                },
+            };
+            let raw = match read_http_head(c) {
+                Result::Ok(h) => h,
+                Result::Err(e) => {
+                    close_conn(c);
+                    raise e;
+                },
+            };
+            let header_bytes = bytes_slice_resp(raw, 0, raw.len() - 4);
+            let status = parse_status_line(header_bytes)?;
+            let names: Vec<string> = Vec::new();
+            let values: Vec<string> = Vec::new();
+            collect_header_pairs(header_bytes, names, values)?;
+            let next = redirect_request(cur, u, status, header_ci(names, values, "Location"))?;
+            let follow = false;
+            match next {
+                Option::Some(r) => {
+                    if hops < self.max_redirects {
+                        follow = true;
+                        hops = hops + 1;
+                        cur = r;
+                    } else if self.max_redirects > 0 {
+                        close_conn(c);
+                        raise HttpError::Redirect;
+                    }
+                },
+                Option::None => {},
+            };
+            if follow {
+                close_conn(c);
+                continue;
+            }
+            let no_body = cur.method_val() == "HEAD" || status < 200 || status == 204 || status == 304;
+            let body_len = 0;
+            if no_body == false {
+                body_len = header_block_body_len(header_bytes)?;
+            }
+            return BodyStream::start(status, names, values, cur.url_val(), c, body_len, no_body);
+        }
+    }
+
+    // The serialized HTTP/1.1 head of `req` for `u`; `keep` asks for
+    // keep-alive, else `Connection: close`.
+    fn head_for(Request req, Url u, bool keep) -> Result<Vec<byte>, HttpError> {
         let method = req.method_val();
-        let url = req.url_val();
         let headers = req.headers_val();
-        let body = req.body_val();
-        let u = parse_url(url)?;
-        let bl = body.len();
+        let bl = req.body_val().len();
         let n = headers.names.len();
-        let keep = self.use_pool;
         if n > 0 {
             if headers_have_crlf(headers.names, headers.values) == 1 {
                 http_err_invalid_header()?;
@@ -194,32 +338,24 @@ impl Client {
             let extras = format_extra_headers_str(headers.names, headers.values);
             if extras != "__NONE__" {
                 let extras = extras_sanitize(extras)?;
-                if keep == 1 {
-                    let head = build_request_head_extras_keepalive(method, u, extras, bl)?;
-                    if request_line_ok(head) == 0 {
-                        http_err_bad_url()?;
-                    }
-                    return self.request_send(head, u, body)?;
-                }
                 let head = build_request_head_extras(method, u, extras, bl)?;
+                if keep {
+                    head = build_request_head_extras_keepalive(method, u, extras, bl)?;
+                }
                 if request_line_ok(head) == 0 {
                     http_err_bad_url()?;
                 }
-                return self.request_send(head, u, body)?;
+                return head;
             }
-        }
-        if keep == 1 {
-            let head = build_request_head_keepalive(method, u, headers, bl)?;
-            if request_line_ok(head) == 0 {
-                http_err_bad_url()?;
-            }
-            return self.request_send(head, u, body)?;
         }
         let head = build_request_head(method, u, headers, bl)?;
+        if keep {
+            head = build_request_head_keepalive(method, u, headers, bl)?;
+        }
         if request_line_ok(head) == 0 {
             http_err_bad_url()?;
         }
-        return self.request_send(head, u, body)?;
+        return head;
     }
 
     /// Sends `GET url` over HTTP/1.1. Errors are as for `send`.
