@@ -1,5 +1,6 @@
 // TCP/TLS connection pool for HTTP/1.1 keep-alive (M4).
-use io::net::tcp::connect as tcp_connect;
+use io::{Stream};
+use io::net::tcp::{connect_timeout as tcp_connect_timeout};
 use tls::client::{enable as tls_enable, ClientOpts};
 use conv::{int_to_dec};
 use http::url::{
@@ -12,6 +13,7 @@ use http::url::{
     http_io,
 };
 use http::conn::{Conn, HttpConn, close_conn};
+use http::proxy::{Proxy};
 
 /// Idle HTTP/1.1 connections, keyed by scheme, host and port, for keep-alive.
 ///
@@ -47,6 +49,12 @@ class ConnPool {
     keys: Vec<string>,
     conns: Vec<HttpConn>,
     max_size: int,
+    /// The proxy new connections go through, if any (`Client::proxy`).
+    pub proxy: Option<Proxy>,
+    /// A PEM file of extra trusted roots for `https` (`Client::ca_file`), or `""`.
+    pub ca_path: string,
+    /// The TCP connect and TLS handshake deadline in milliseconds; 0 or less means none.
+    pub connect_ms: int,
 }
 
 impl ConnPool {
@@ -54,7 +62,7 @@ impl ConnPool {
     pub static fn new() -> ConnPool {
         let keys: Vec<string> = Vec::new();
         let conns: Vec<HttpConn> = Vec::new();
-        return new ConnPool(keys, conns, 4);
+        return new ConnPool(keys, conns, 4, Option::None, "", 0);
     }
 
     /// Sets the most idle connections the pool keeps.
@@ -82,12 +90,16 @@ impl ConnPool {
         if scheme != "http" && scheme != "https" {
             raise HttpError::UnsupportedScheme;
         }
-        let s = tcp_connect(host, port).map_err(http_io)?;
+        let s = self.dial(host, port)?;
         if scheme == "http" {
             let c: Conn = s;
             return c;
         }
-        return match tls_enable(s, host, new ClientOpts(true, Option::None, Option::None, 0, "")) {
+        let ca: Option<string> = Option::None;
+        if self.ca_path.len() > 0 {
+            ca = Option::Some(self.ca_path);
+        }
+        return match tls_enable(s, host, new ClientOpts(true, Option::None, ca, self.connect_ms, "")) {
             Result::Ok(t) => {
                 let c: Conn = t;
                 c
@@ -96,6 +108,21 @@ impl ConnPool {
                 let _ = s.close();
                 raise HttpError::Tls(e);
             },
+        };
+    }
+
+    /// A TCP stream to `host:port`: direct, or a tunnel through the proxy
+    /// when one is set and does not bypass `host`.
+    fn dial(string host, int port) -> Result<Stream, HttpError> {
+        return match self.proxy {
+            Option::Some(p) => {
+                if p.applies_to(host) {
+                    p.tunnel(host, port, self.connect_ms)?
+                } else {
+                    tcp_connect_timeout(host, port, self.connect_ms).map_err(http_io)?
+                }
+            },
+            Option::None => tcp_connect_timeout(host, port, self.connect_ms).map_err(http_io)?,
         };
     }
 

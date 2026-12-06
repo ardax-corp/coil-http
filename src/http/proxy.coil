@@ -1,0 +1,317 @@
+// Forward proxies: HTTP and HTTPS requests through an HTTP proxy, as a
+// CONNECT tunnel.
+use io::Stream;
+use io::IoError;
+use io::sync::write_all;
+use io::net::tcp::connect_timeout as tcp_connect_timeout;
+use env::var;
+use string::to_bytes;
+use text::{Searchable, Text};
+use conv::{int_to_dec, parse_int};
+use encoding::encode as b64_encode;
+use http::url::HttpError;
+use http::url::http_io;
+use http::url::has_crlf;
+use http::response::find_header_end;
+use http::response::bytes_slice_resp;
+use http::response::parse_status_line;
+
+/// An HTTP forward proxy and the hosts that bypass it.
+///
+/// `Client::proxy` routes every request through one, and
+/// `Client::proxy_from_env` builds one from `HTTPS_PROXY` / `HTTP_PROXY` and
+/// `NO_PROXY`. Each connection opens a `CONNECT host:port` tunnel through the
+/// proxy, and TLS (for `https`) runs end to end inside it, so the proxy never
+/// sees the request.
+///
+/// # Examples
+///
+/// ```
+/// # use tests::assert;
+/// use http::proxy::Proxy;
+///
+/// let p = match Proxy::parse("http://user:secret@proxy.example:3128") {
+///     Result::Ok(p) => p,
+///     Result::Err(e) => panic e.show(),
+/// };
+/// assert!(p.host == "proxy.example");
+/// assert!(p.port == 3128);
+/// p.bypass("internal.example");
+/// assert!(p.applies_to("github.com"));
+/// assert!(p.applies_to("api.internal.example") == false);
+/// ```
+class Proxy {
+    /// The proxy's host name or IPv4 address.
+    pub host: string,
+    /// The proxy's port (1080 when the URL names none, as curl does).
+    pub port: int,
+    /// The `Proxy-Authorization` value (`Basic …`) from the URL's user info, or `""`.
+    pub auth: string,
+    /// `NO_PROXY` entries: a host, a `.domain` / `domain` suffix, or `*`.
+    pub bypass_list: Vec<string>,
+}
+
+impl Proxy {
+    /// Parses a proxy URL: `http://[user:password@]host[:port][/]`, or the
+    /// same without the scheme.
+    ///
+    /// Returns `UnsupportedScheme` for any scheme but `http` (a TLS
+    /// connection to the proxy itself is not supported) and `BadUrl` for an
+    /// empty host, a bad port or CR / LF.
+    pub static fn parse(string url) -> Result<Proxy, HttpError> {
+        let rest = url.trim();
+        if has_crlf(rest) == 1 {
+            raise HttpError::BadUrl;
+        }
+        match rest.split_once("://") {
+            Option::Some(pair) => {
+                let (scheme, after) = pair;
+                if scheme.to_lower() != "http" {
+                    raise HttpError::UnsupportedScheme;
+                }
+                rest = after;
+            },
+            Option::None => {},
+        }
+        let slash = rest.find("/");
+        match slash {
+            Option::Some(sp) => {
+                rest = rest.slice(0, sp.start).unwrap_or("");
+            },
+            Option::None => {},
+        }
+        let auth = "";
+        let at = last_at(rest);
+        if at >= 0 {
+            let user_info = rest.slice(0, at).unwrap_or("");
+            rest = rest.slice(at + 1, rest.len()).unwrap_or("");
+            auth = "Basic " + b64_encode(to_bytes(percent_decode(user_info)));
+        }
+        let host = rest;
+        let port = 1080;
+        match rest.split_once(":") {
+            Option::Some(pair) => {
+                let (h, p) = pair;
+                host = h;
+                port = match parse_int(p) {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => -1,
+                };
+            },
+            Option::None => {},
+        }
+        if host.len() == 0 || port <= 0 || port > 65535 {
+            raise HttpError::BadUrl;
+        }
+        let none: Vec<string> = Vec::new();
+        return new Proxy(host, port, auth, none);
+    }
+
+    /// Adds `NO_PROXY` style entries: a comma-separated list of hosts,
+    /// domain suffixes (`.example.com` or `example.com`, which also covers
+    /// its subdomains) or `*` for every host. A `host:port` entry matches by
+    /// host; CIDR ranges are kept but match only the same literal address.
+    pub fn bypass(string entries) {
+        let parts = entries.split(",");
+        let i = 0;
+        while i < parts.len() {
+            let e = parts[i].trim().to_lower();
+            i = i + 1;
+            match e.split_once(":") {
+                Option::Some(pair) => {
+                    let (h, _) = pair;
+                    e = h;
+                },
+                Option::None => {},
+            }
+            if e.starts_with("*.") {
+                e = e.slice(1, e.len()).unwrap_or(e);
+            }
+            if e.len() > 0 {
+                self.bypass_list.push(e);
+            }
+        }
+    }
+
+    /// Whether a request to `host` goes through the proxy: `false` when a
+    /// bypass entry matches it.
+    pub fn applies_to(string host) -> bool {
+        let h = host.to_lower();
+        let i = 0;
+        while i < self.bypass_list.len() {
+            let e = self.bypass_list[i];
+            i = i + 1;
+            if e == "*" || e == h {
+                return false;
+            }
+            if e.starts_with(".") {
+                if h.ends_with(e) || h == e.slice(1, e.len()).unwrap_or("") {
+                    return false;
+                }
+            } else if h.ends_with("." + e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Opens a TCP connection to the proxy and a `CONNECT host:port` tunnel
+    /// through it; the returned stream talks to `host:port`.
+    ///
+    /// Returns `Proxy(status)` when the proxy answers anything but 2xx (407
+    /// asks for credentials, 403 is a policy refusal), `Io` when the socket
+    /// fails and `Protocol` when the answer is not HTTP.
+    /// `connect_ms` bounds the TCP connect to the proxy (0: no deadline).
+    pub fn tunnel(string host, int port, int connect_ms) -> Result<Stream, HttpError> {
+        let s = tcp_connect_timeout(self.host, self.port, connect_ms).map_err(http_io)?;
+        let target = host + ":" + int_to_dec(port);
+        let head = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n";
+        if self.auth.len() > 0 {
+            head = head + "Proxy-Authorization: " + self.auth + "\r\n";
+        }
+        head = head + "\r\n";
+        match write_all(s, to_bytes(head)) {
+            Result::Ok(_) => 0,
+            Result::Err(e) => {
+                let _ = s.close();
+                raise HttpError::Io(e);
+            },
+        }
+        let status = match read_connect_status(s) {
+            Result::Ok(code) => code,
+            Result::Err(e) => {
+                let _ = s.close();
+                raise e;
+            },
+        };
+        if status < 200 || status > 299 {
+            let _ = s.close();
+            raise HttpError::Proxy(status);
+        }
+        return s;
+    }
+}
+
+/// The proxy for `scheme` (`http` or `https`) from the environment, as curl
+/// reads it: `https_proxy` / `HTTPS_PROXY` (or `http_proxy` / `HTTP_PROXY`),
+/// then `all_proxy` / `ALL_PROXY`, with `no_proxy` / `NO_PROXY` as its bypass
+/// list. `None` when none is set, it does not parse, or the program has no
+/// `--allow-env`.
+fn proxy_from_env(string scheme) -> Option<Proxy> {
+    let url = "";
+    if scheme == "https" || scheme == "wss" {
+        url = env_first("https_proxy", "HTTPS_PROXY");
+    } else {
+        url = env_first("http_proxy", "HTTP_PROXY");
+    }
+    if url.len() == 0 {
+        url = env_first("all_proxy", "ALL_PROXY");
+    }
+    if url.len() == 0 {
+        return Option::None;
+    }
+    let p = match Proxy::parse(url) {
+        Result::Ok(p) => p,
+        Result::Err(_) => {
+            return Option::None;
+        },
+    };
+    p.bypass(env_first("no_proxy", "NO_PROXY"));
+    return Option::Some(p);
+}
+
+fn env_first(string a, string b) -> string {
+    let v = var(a).unwrap_or("");
+    if v.len() > 0 {
+        return v;
+    }
+    return var(b).unwrap_or("");
+}
+
+// The index of the last `@`, or -1.
+fn last_at(string s) -> int {
+    let b = to_bytes(s);
+    let at: byte = "@";
+    let i = b.len() - 1;
+    while i >= 0 {
+        if b[i] == at {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn hex_val(byte c) -> int {
+    let n = c as int;
+    if n >= 48 && n <= 57 {
+        return n - 48;
+    }
+    if n >= 65 && n <= 70 {
+        return n - 55;
+    }
+    if n >= 97 && n <= 102 {
+        return n - 87;
+    }
+    return -1;
+}
+
+// `%XX` escapes in URL user info (a password with `@` or `:` in it).
+fn percent_decode(string s) -> string {
+    let b = to_bytes(s);
+    let pct: byte = "%";
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < b.len() {
+        if b[i] == pct && i + 2 < b.len() {
+            let hi = hex_val(b[i + 1]);
+            let lo = hex_val(b[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo) as byte);
+                i = i + 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return string::from_bytes(out).unwrap_or(s);
+}
+
+// Reads the proxy's answer to CONNECT up to the blank line and returns its
+// status. Nothing may follow the head: the tunnel is the target's from here.
+fn read_connect_status(Stream s) -> Result<int, HttpError> {
+    let acc: Vec<byte> = Vec::new();
+    let buf: Vec<byte> = Vec::new();
+    let k = 0;
+    while k < 512 {
+        buf.push(0);
+        k = k + 1;
+    }
+    while find_header_end(acc) == 999999 {
+        if acc.len() > 16384 {
+            raise HttpError::Protocol;
+        }
+        let n = match s.read(buf) {
+            Result::Ok(Option::Some(k)) => k,
+            Result::Ok(Option::None) => -1,
+            Result::Err(IoError::WouldBlock) => 0,
+            Result::Err(e) => {
+                raise HttpError::Io(e);
+            },
+        };
+        if n < 0 {
+            raise HttpError::Protocol;
+        }
+        if n == 0 {
+            s.wait_readable().map_err(http_io)?;
+        }
+        let j = 0;
+        while j < n {
+            acc.push(buf[j]);
+            j = j + 1;
+        }
+    }
+    let sep = find_header_end(acc);
+    return parse_status_line(bytes_slice_resp(acc, 0, sep))?;
+}
