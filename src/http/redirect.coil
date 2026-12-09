@@ -1,6 +1,6 @@
 // Following HTTP redirects: where a 3xx response points, and the request
 // that goes there.
-use text::Searchable;
+use text::{Searchable, Text};
 use conv::int_to_dec;
 use http::url::HttpError;
 use http::url::Url;
